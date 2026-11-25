@@ -75,7 +75,7 @@ async function collaborativeAi(body){
   return{...final,collaboration:{mode:' ortak cevap',providers:drafts.map(({id,label,status,error})=>({id,label,status,error}))}};
 }
 const settingsPath=path.join(__dirname,'admin-settings.json');
-let siteSettings={announcement:'',modules:{prompt:true,chat:true,sheet:true,lab:true,generator:true,multi:true}};
+let siteSettings={announcement:'',modules:{prompt:true,chat:true,sheet:true,lab:true,generator:true,video:true,multi:true}};
 try{const saved=JSON.parse(fs.readFileSync(settingsPath,'utf8'));siteSettings={...siteSettings,...saved,modules:{...siteSettings.modules,...(saved.modules&&typeof saved.modules==='object'?saved.modules:{})}};}catch{}
 function publicSettings(){return {announcement:String(siteSettings.announcement||'').slice(0,500),modules:{...siteSettings.modules}}}
 function adminCookie(value,maxAge=2592000){return `${adminCookieName}=${value}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${maxAge}`}
