@@ -11,16 +11,27 @@ const isAuthed=req=>!!accessPassword&&validCookie(req,cookieName,accessToken);
 const isAdmin=req=>!!adminPassword&&validCookie(req,adminCookieName,adminToken);
 const json=(res,status,data,headers={})=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8',...headers});res.end(JSON.stringify(data));};
 async function readBody(req){let raw='';for await(const chunk of req)raw+=chunk;try{return JSON.parse(raw||'{}')}catch{return {}}}
-async function ai(body){
-  const messages=Array.isArray(body.messages)?body.messages:[];
-  const r=await fetch(`${process.env.MANUS_API_URL}/v1/chat/completions`,{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${process.env.MANUS_API_KEY}`},body:JSON.stringify({messages})});
-  const data=await r.json().catch(()=>({}));
-  if(!r.ok||data.error) throw new Error(data.error?.message||'AI servisi hata verdi.');
-  const text=data.choices?.[0]?.message?.content||'';
-  if(body.json){let value;try{value=JSON.parse(text.replace(/^```json\s*|\s*```$/g,''));}catch{throw new Error('AI geçerli JSON döndürmedi.')}return {text,value};}
-  return {text};
-}
 function parseJsonText(text){return JSON.parse(String(text||'').replace(/^```(?:json)?\s*|\s*```$/gi,''))}
+const geminiModel=()=>process.env.GEMINI_MODEL||'gemini-3.8-flash';
+async function generateGemini(messages,{json=false,maxOutputTokens=8192}={}){
+  const key=process.env.GEMINI_API_KEY;
+  if(!key)throw new Error('Gemini API anahtarı sunucuda tanımlı değil. Render ortam değişkenlerine GEMINI_API_KEY ekleyin.');
+  const safe=(Array.isArray(messages)?messages:[]).slice(-32).map(m=>({role:m.role==='assistant'?'assistant':m.role==='system'?'system':'user',content:String(m.content||'').slice(0,16000)})).filter(m=>m.content);
+  const system=safe.filter(m=>m.role==='system').map(m=>m.content).join('\n\n');
+  const contents=safe.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}));
+  if(!contents.length)throw new Error('Mesaj boş olamaz.');
+  const generationConfig={temperature:.35,maxOutputTokens};
+  if(json)generationConfig.responseMimeType='application/json';
+  const model=geminiModel();
+  const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify({contents,...(system?{systemInstruction:{parts:[{text:system}]}}:{}),generationConfig})});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok||data.error){const detail=data.error?.message||'Gemini API yanıt vermedi.';if(r.status===429)throw new Error(`Gemini kullanım kotası aşıldı veya hız sınırına ulaşıldı. ${detail}`);throw new Error(detail);}
+  const text=data.candidates?.[0]?.content?.parts?.map(x=>x.text||'').join('')||'';
+  if(!text)throw new Error('Gemini boş yanıt verdi.');
+  if(json){try{return{text,value:parseJsonText(text)}}catch{throw new Error('Gemini geçerli JSON döndürmedi.')}}
+  return{text};
+}
+async function ai(body){return generateGemini(body.messages,{json:body.json})}
 const externalProviders={
   openai:{label:'ChatGPT / OpenAI',key:'OPENAI_API_KEY'},
   anthropic:{label:'Claude / Anthropic',key:'ANTHROPIC_API_KEY'},
@@ -38,41 +49,14 @@ async function callProvider(id,messages){
       const system=messages.filter(m=>m.role==='system').map(m=>m.content).join('\n');const content=messages.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'assistant':'user',content:m.content}));
       r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2026-10-21'},body:JSON.stringify({model:'claude-haiku-5-5',max_tokens:1800,system, messages:content})});data=await r.json().catch(()=>({}));text=data.content?.map(x=>x.text||'').join('')||'';
     }else{
-      const contents=messages.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}));
-      r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${encodeURIComponent(key)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contents,generationConfig:{temperature:.35,maxOutputTokens:1800}})});data=await r.json().catch(()=>({}));text=data.candidates?.[0]?.content?.parts?.map(x=>x.text||'').join('')||'';
+      const result=await generateGemini(messages);return{id,label:p.label,status:'ACTIVE',text:result.text};
     }
     if(!r.ok||data.error||!text)throw new Error(data.error?.message||'Sağlayıcı yanıt vermedi.');return{id,label:p.label,status:'ACTIVE',text};
   }catch(e){return{id,label:p.label,status:'INACTIVE',error:String(e.message||'Bağlantı hatası').slice(0,220)}}
 }
 async function multiAi(body){const message=String(body.message||'').trim().slice(0,16000);if(!message)throw new Error('Mesaj boş olamaz.');const selected=(Array.isArray(body.providers)?body.providers:['openai','anthropic','gemini']).filter(id=>externalProviders[id]);const messages=[{role:'user',content:`Türkçe yanıt ver. Kullanıcı isteği:\n${message}`}];const results=await Promise.all(selected.map(id=>callProvider(id,messages)));return{results,available:providerStatus()}}
 async function collaborativeAi(body){
-  const messages=cleanMessages(body.messages);if(!messages.length)throw new Error('Mesaj boş olamaz.');
-  const drafts=[];let manusError='';
-  const [manusResult,externalResults]=await Promise.all([
-    ai({...body,messages}).catch(e=>{manusError=String(e.message||'Manus yanıt vermedi.');return null}),
-    Promise.all(Object.keys(externalProviders).map(id=>callProvider(id,messages)))
-  ]);
-  if(manusResult?.text)drafts.push({id:'manus',label:'Manus',status:'ACTIVE',text:manusResult.text});
-  else drafts.push({id:'manus',label:'Manus',status:'INACTIVE',error:manusError||'Yanıt alınamadı.'});
-  externalResults.forEach(r=>{if(r.status==='ACTIVE'&&r.text)drafts.push(r);});
-  if(!drafts.some(d=>d.status==='ACTIVE'))throw new Error('Hiçbir yapay zekâ yanıt veremedi.');
-  const dossier=drafts.filter(d=>d.status==='ACTIVE').map(d=>`### ${d.label}\n${d.text.slice(0,7000)}`).join('\n\n');
-  const synthesis=[
-    {role:'system',content:`Sen dört yapay zekânın ortak cevap editörüsün. Manus, ChatGPT/OpenAI, Claude ve Gemini taslaklarını karşılaştır. Çelişkileri fark et, hatalı veya uydurma bilgiyi ayıkla, ortak güçlü noktaları birleştir ve kullanıcıya Türkçe, tek ve uygulanabilir bir cevap ver. Kullanıcı araştırma istiyorsa kaynak uydurma; taslaklarda doğrulanmamış bilgi varsa bunu açıkça belirt. Sağlayıcıların adlarını ve taslak sürecini kullanıcıya anlatma. ${body.json?'Yalnızca geçerli JSON döndür; Markdown kod çiti kullanma.':'Yalnızca kullanıcıya teslim edilecek nihai ortak cevabı döndür.'}`},
-    {role:'user',content:`KULLANICI İSTEĞİ VE KONUŞMA:\n${messages.map(m=>`${m.role}: ${m.content}`).join('\n').slice(-12000)}\n\nMODEL TASLAKLARI:\n${dossier}`}
-  ];
-  let final=null,synthesisError='';
-  try{final=await ai({messages:synthesis,json:body.json});}catch(e){synthesisError=String(e.message||'Ortak cevap oluşturulamadı.');}
-  if(!final){
-    const fallback=externalResults.find(r=>r.status==='ACTIVE'&&r.text);
-    if(fallback){
-      const r=await callProvider(fallback.id,synthesis);
-      if(r.status==='ACTIVE'&&r.text)final={text:r.text};
-    }
-  }
-  if(!final)throw new Error(synthesisError||'Ortak cevap oluşturulamadı.');
-  if(body.json){try{final.value=final.value??parseJsonText(final.text)}catch{throw new Error('Ortak yapay zekâlar geçerli JSON üretemedi.')}}
-  return{...final,collaboration:{mode:' ortak cevap',providers:drafts.map(({id,label,status,error})=>({id,label,status,error}))}};
+  return ai(body);
 }
 const settingsPath=path.join(__dirname,'admin-settings.json');
 let siteSettings={announcement:'',modules:{prompt:true,chat:true,sheet:true,lab:true,generator:true,video:true,multi:true}};
@@ -82,6 +66,7 @@ function adminCookie(value,maxAge=2592000){return `${adminCookieName}=${value}; 
 const server=http.createServer(async(req,res)=>{
   res.setHeader('Access-Control-Allow-Origin','*');
   if(req.method==='GET'&&req.url==='/api/session')return json(res,200,{authenticated:isAuthed(req)});
+  if(req.method==='GET'&&req.url==='/api/ai/status')return json(res,200,{available:!!process.env.GEMINI_API_KEY,model:geminiModel()});
   if(req.method==='POST'&&req.url==='/api/login'){
     const body=await readBody(req);
     if(!accessPassword||typeof body.password!=='string'||body.password.trim()!==accessPassword.trim())return json(res,401,{error:'Şifre yanlış.'});
