@@ -1,105 +1,23 @@
-const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const http=require('http'),fs=require('fs'),path=require('path');
 const port=Number(process.env.PORT||3000);
-const accessPassword=process.env.APP_ACCESS_PASSWORD||'';
-const adminPassword=process.env.APP_ADMIN_PASSWORD||'';
-const cookieName='aistudio_access',adminCookieName='aistudio_admin',adminPath='/aistudio-yonetim-8b6f2d';
-const token=(secret,label)=>crypto.createHmac('sha256',secret).update(label).digest('hex');
-const accessToken=()=>token(accessPassword,'aistudio-auth-v1'),adminToken=()=>token(adminPassword,'aistudio-admin-v1');
-const cookies=req=>Object.fromEntries((req.headers.cookie||'').split(';').map(x=>x.trim().split('=').map(decodeURIComponent)).filter(x=>x.length===2));
-const validCookie=(req,name,value)=>{const got=cookies(req)[name]||'';return value&&got.length===64&&crypto.timingSafeEqual(Buffer.from(got),Buffer.from(value()));};
-const isAuthed=req=>!!accessPassword&&validCookie(req,cookieName,accessToken);
-const isAdmin=req=>!!adminPassword&&validCookie(req,adminCookieName,adminToken);
-const json=(res,status,data,headers={})=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8',...headers});res.end(JSON.stringify(data));};
-async function readBody(req){let raw='';for await(const chunk of req)raw+=chunk;try{return JSON.parse(raw||'{}')}catch{return {}}}
-function parseJsonText(text){return JSON.parse(String(text||'').replace(/^```(?:json)?\s*|\s*```$/gi,''))}
-const geminiModel=()=>process.env.GEMINI_MODEL||'gemini-3.8-flash';
-async function generateGemini(messages,{json=false,maxOutputTokens=8192}={}){
-  const key=process.env.GEMINI_API_KEY;
-  if(!key)throw new Error('Gemini API anahtarı sunucuda tanımlı değil. Render ortam değişkenlerine GEMINI_API_KEY ekleyin.');
-  const safe=(Array.isArray(messages)?messages:[]).slice(-32).map(m=>({role:m.role==='assistant'?'assistant':m.role==='system'?'system':'user',content:String(m.content||'').slice(0,16000)})).filter(m=>m.content);
-  const system=safe.filter(m=>m.role==='system').map(m=>m.content).join('\n\n');
-  const contents=safe.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}));
-  if(!contents.length)throw new Error('Mesaj boş olamaz.');
-  const generationConfig={temperature:.35,maxOutputTokens};
-  if(json)generationConfig.responseMimeType='application/json';
-  const model=geminiModel();
-  const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify({contents,...(system?{systemInstruction:{parts:[{text:system}]}}:{}),generationConfig})});
-  const data=await r.json().catch(()=>({}));
-  if(!r.ok||data.error){const detail=data.error?.message||'Gemini API yanıt vermedi.';if(r.status===429)throw new Error(`Gemini kullanım kotası aşıldı veya hız sınırına ulaşıldı. ${detail}`);throw new Error(detail);}
-  const text=data.candidates?.[0]?.content?.parts?.map(x=>x.text||'').join('')||'';
-  if(!text)throw new Error('Gemini boş yanıt verdi.');
-  if(json){try{return{text,value:parseJsonText(text)}}catch{throw new Error('Gemini geçerli JSON döndürmedi.')}}
-  return{text};
+const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.json':'application/json; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.svg':'image/svg+xml','.ico':'image/x-icon','.webmanifest':'application/manifest+json'};
+const json=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Access-Control-Allow-Origin':'*'});res.end(JSON.stringify(data));};
+async function readBody(req){let raw='';for await(const chunk of req)raw+=chunk;if(raw.length>20_000_000)throw new Error('İstek çok büyük.');try{return JSON.parse(raw||'{}')}catch{throw new Error('Geçersiz JSON.')}}
+async function gemini(body){
+ const key=process.env.GEMINI_API_KEY;if(!key)throw new Error('Render ortamında GEMINI_API_KEY tanımlı değil.');
+ const contents=Array.isArray(body.contents)?body.contents:[];if(!contents.length)throw new Error('Mesaj boş olamaz.');
+ const model=process.env.GEMINI_MODEL||'gemini-3.8-flash';
+ const generationConfig={maxOutputTokens:8192};if(body.json)generationConfig.responseMimeType='application/json';
+ const payload={contents,generationConfig};if(body.system)payload.systemInstruction={parts:[{text:String(body.system).slice(0,16000)}]};
+ const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},body:JSON.stringify(payload)});
+ const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data?.error?.message||`Gemini API hatası (${r.status}).`);
+ const text=(data?.candidates?.[0]?.content?.parts||[]).map(x=>x.text||'').join('').trim();if(!text)throw new Error('Gemini boş yanıt verdi.');return{text};
 }
-async function ai(body){return generateGemini(body.messages,{json:body.json})}
-const externalProviders={
-  openai:{label:'ChatGPT / OpenAI',key:'OPENAI_API_KEY'},
-  anthropic:{label:'Claude / Anthropic',key:'ANTHROPIC_API_KEY'},
-  gemini:{label:'Gemini / Google',key:'GEMINI_API_KEY'}
-};
-function providerStatus(){return Object.fromEntries(Object.entries(externalProviders).map(([id,p])=>[id,{id,label:p.label,status:process.env[p.key]?'READY':'INACTIVE'}]))}
-function cleanMessages(messages){return (Array.isArray(messages)?messages:[]).slice(-16).map(m=>({role:m.role==='assistant'?'assistant':'user',content:String(m.content||'').slice(0,16000)})).filter(m=>m.content)}
-async function callProvider(id,messages){
-  const p=externalProviders[id],key=p&&process.env[p.key];if(!p)return {id,status:'INACTIVE',error:'Bilinmeyen sağlayıcı.'};if(!key)return {id,label:p.label,status:'INACTIVE',error:'API anahtarı tanımlı değil.'};
-  try{
-    let r,data,text;
-    if(id==='openai'){
-      r=await fetch('https://api.openai.com/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','Authorization':`Bearer ${key}`},body:JSON.stringify({model:'gpt-4o-mini',messages,temperature:.35})});data=await r.json().catch(()=>({}));text=data.choices?.[0]?.message?.content||'';
-    }else if(id==='anthropic'){
-      const system=messages.filter(m=>m.role==='system').map(m=>m.content).join('\n');const content=messages.filter(m=>m.role!=='system').map(m=>({role:m.role==='assistant'?'assistant':'user',content:m.content}));
-      r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':'2026-10-21'},body:JSON.stringify({model:'claude-haiku-5-5',max_tokens:1800,system, messages:content})});data=await r.json().catch(()=>({}));text=data.content?.map(x=>x.text||'').join('')||'';
-    }else{
-      const result=await generateGemini(messages);return{id,label:p.label,status:'ACTIVE',text:result.text};
-    }
-    if(!r.ok||data.error||!text)throw new Error(data.error?.message||'Sağlayıcı yanıt vermedi.');return{id,label:p.label,status:'ACTIVE',text};
-  }catch(e){return{id,label:p.label,status:'INACTIVE',error:String(e.message||'Bağlantı hatası').slice(0,220)}}
-}
-async function multiAi(body){const message=String(body.message||'').trim().slice(0,16000);if(!message)throw new Error('Mesaj boş olamaz.');const selected=(Array.isArray(body.providers)?body.providers:['openai','anthropic','gemini']).filter(id=>externalProviders[id]);const messages=[{role:'user',content:`Türkçe yanıt ver. Kullanıcı isteği:\n${message}`}];const results=await Promise.all(selected.map(id=>callProvider(id,messages)));return{results,available:providerStatus()}}
-async function collaborativeAi(body){
-  return ai(body);
-}
-const settingsPath=path.join(__dirname,'admin-settings.json');
-let siteSettings={announcement:'',modules:{prompt:true,chat:true,sheet:true,lab:true,generator:true,video:true,multi:true}};
-try{const saved=JSON.parse(fs.readFileSync(settingsPath,'utf8'));siteSettings={...siteSettings,...saved,modules:{...siteSettings.modules,...(saved.modules&&typeof saved.modules==='object'?saved.modules:{})}};}catch{}
-function publicSettings(){return {announcement:String(siteSettings.announcement||'').slice(0,500),modules:{...siteSettings.modules}}}
-function adminCookie(value,maxAge=2592000){return `${adminCookieName}=${value}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${maxAge}`}
 const server=http.createServer(async(req,res)=>{
-  res.setHeader('Access-Control-Allow-Origin','*');
-  if(req.method==='GET'&&req.url==='/api/session')return json(res,200,{authenticated:isAuthed(req)});
-  if(req.method==='GET'&&req.url==='/api/ai/status')return json(res,200,{available:!!process.env.GEMINI_API_KEY,model:geminiModel()});
-  if(req.method==='POST'&&req.url==='/api/login'){
-    const body=await readBody(req);
-    if(!accessPassword||typeof body.password!=='string'||body.password.trim()!==accessPassword.trim())return json(res,401,{error:'Şifre yanlış.'});
-    return json(res,200,{authenticated:true},{'Set-Cookie':`${cookieName}=${accessToken()}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=2592000`});
-  }
-  if(req.method==='POST'&&req.url==='/api/logout')return json(res,200,{ok:true},{'Set-Cookie':`${cookieName}=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0`});
-  if(req.method==='GET'&&req.url==='/api/site-settings')return json(res,200,publicSettings());
-  if(req.method==='GET'&&req.url==='/api/admin/session')return json(res,200,{authenticated:isAdmin(req)});
-  if(req.method==='POST'&&req.url==='/api/admin/login'){
-    const body=await readBody(req);
-    if(!adminPassword||typeof body.password!=='string'||body.password.trim()!==adminPassword.trim())return json(res,401,{error:'Yönetici parolası yanlış.'});
-    return json(res,200,{authenticated:true},{'Set-Cookie':adminCookie(adminToken())});
-  }
-  if(req.method==='POST'&&req.url==='/api/admin/logout')return json(res,200,{ok:true},{'Set-Cookie':adminCookie('',0)});
-  if(req.method==='GET'&&req.url==='/api/admin/settings')return isAdmin(req)?json(res,200,siteSettings):json(res,401,{error:'Yönetici girişi gerekli.'});
-  if(req.method==='POST'&&req.url==='/api/admin/settings'){
-    if(!isAdmin(req))return json(res,401,{error:'Yönetici girişi gerekli.'});
-    const body=await readBody(req),mods=body.modules&&typeof body.modules==='object'?body.modules:{};
-    siteSettings={announcement:typeof body.announcement==='string'?body.announcement.slice(0,500):siteSettings.announcement,modules:{...siteSettings.modules,...Object.fromEntries(Object.keys(siteSettings.modules).map(k=>[k,mods[k]!==false]))}};
-    try{fs.writeFileSync(settingsPath,JSON.stringify(siteSettings,null,2));}catch{}
-    return json(res,200,{ok:true,settings:publicSettings()});
-  }
-  if(req.method==='GET'&&req.url==='/api/multi-ai/status')return isAuthed(req)?json(res,200,{providers:providerStatus()}):json(res,401,{error:'Önce uygulama şifresiyle giriş yapın.'});
-  if(req.method==='POST'&&req.url==='/api/multi-ai'){
-    if(!isAuthed(req))return json(res,401,{error:'Önce uygulama şifresiyle giriş yapın.'});
-    try{return json(res,200,await multiAi(await readBody(req)))}catch(e){return json(res,400,{error:e.message});}
-  }
-  if(req.method==='POST'&&req.url==='/api/ai'){
-    if(!isAuthed(req))return json(res,401,{error:'Önce uygulama şifresiyle giriş yapın.'});
-    try{return json(res,200,await collaborativeAi(await readBody(req)))}catch(e){return json(res,500,{error:e.message});}
-  }
-  const requested=req.url.split('?')[0];let file=requested===adminPath?'/admin.html':(requested==='/'?'/index.html':requested);file=path.join(__dirname,'public',path.normalize(file));
-  if(!file.startsWith(path.join(__dirname,'public'))){res.writeHead(403);return res.end('Forbidden');}
-  fs.readFile(file,(e,d)=>{if(e&&!path.extname(requested)){file=path.join(__dirname,'public','index.html');fs.readFile(file,(fallbackErr,fallbackData)=>{if(fallbackErr){res.writeHead(404);return res.end('Not found');}res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(fallbackData)});return}if(e){res.writeHead(404);return res.end('Not found');}const ext=path.extname(file);const type={'.html':'text/html; charset=utf-8','.json':'application/json; charset=utf-8','.css':'text/css','.js':'text/javascript'}[ext]||'application/octet-stream';res.writeHead(200,{'Content-Type':type});res.end(d);});
+ res.setHeader('Access-Control-Allow-Origin','*');if(req.method==='OPTIONS'){res.writeHead(204,{'Access-Control-Allow-Headers':'Content-Type'});return res.end();}
+ if(req.method==='GET'&&req.url==='/api/ai/status')return json(res,200,{available:Boolean(process.env.GEMINI_API_KEY),model:process.env.GEMINI_MODEL||'gemini-3.8-flash'});
+ if(req.method==='POST'&&req.url==='/api/gemini'){try{return json(res,200,await gemini(await readBody(req)))}catch(e){return json(res,500,{error:String(e.message||'Gemini yanıt vermedi.')})}}
+ const requested=req.url.split('?')[0];const relative=requested==='/'?'/index.html':requested;const file=path.join(__dirname,relative);if(!file.startsWith(__dirname)||relative.includes('..'))return res.writeHead(403).end('Forbidden');
+ fs.readFile(file,(err,data)=>{if(err)return res.writeHead(404).end('Not found');res.writeHead(200,{'Content-Type':mime[path.extname(file)]||'application/octet-stream'});res.end(data)});
 });
-server.listen(port,'0.0.0.0',()=>console.log(`AI Studio Atölyesi listening on ${port}`));
+server.listen(port,'0.0.0.0',()=>console.log(`Puter AI Chat listening on ${port}`));
